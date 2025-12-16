@@ -1,17 +1,13 @@
 import requests
 import pandas as pd
-import sys
-import time
 import warnings
+import time
 from 实时日线数据获取腾讯 import get_kline_data
 
-# Suppress FutureWarnings
 warnings.simplefilter(action='ignore', category=FutureWarning)
 
-def get_top_gainers(limit=60):
-    """
-    Fetch top gainers from Eastmoney to find today's limit up candidates.
-    """
+def get_top_gainers_eastmoney(limit=50):
+    print("Connecting to Eastmoney market center...")
     url = "http://push2.eastmoney.com/api/qt/clist/get"
     params = {
         "pn": 1,
@@ -23,139 +19,153 @@ def get_top_gainers(limit=60):
         "invt": 2,
         "fid": "f3",
         "fs": "m:0+t:6,m:0+t:80",
-        "fields": "f12,f14,f3"  # Code, Name, ChangePct
+        "fields": "f12,f14,f3"
     }
-    
     try:
-        res = requests.get(url, params=params, timeout=5)
+        res = requests.get(url, params=params, timeout=10)
+        res.raise_for_status()
         data = res.json()
-        if data['data'] and data['data']['diff']:
+        if 'data' in data and 'diff' in data['data']:
             return data['data']['diff']
+        else:
+            print("Eastmoney returned unexpected format.")
+            return []
     except Exception as e:
-        print(f"Error fetching rank list: {e}")
-    return []
+        print(f"Failed to fetch from Eastmoney: {e}")
+        return []
 
-def is_limit_up(change_pct, code, name):
-    if 'ST' in name:
-        return change_pct >= 4.9
-    if code.startswith(('300', '688')):
-        return change_pct >= 19.5
-    return change_pct >= 9.8
+def analyze():
+    # 1. Get Candidates
+    candidates = get_top_gainers_eastmoney(50)
+    if not candidates:
+        print("No candidates found or API error. Cannot perform scan.")
+        # Fallback to checking specific known hot stocks if scan fails
+        candidates = [
+            {'f12': '300265', 'f14': '通光线缆', 'f3': 6.45},
+            {'f12': '002471', 'f14': '中超控股', 'f3': 5.65},
+            {'f12': '002639', 'f14': '雪人股份', 'f3': -4.4},
+            {'f12': '000158', 'f14': '常山北明', 'f3': -2.2}
+        ]
+        print("Using fallback list of core stocks for analysis...")
 
-def analyze_consecutive_limit_ups():
-    print("Fetching top gainers...")
-    candidates = get_top_gainers(60) 
-    
-    limit_up_stocks = []
-    
-    print(f"Found {len(candidates)} candidates. Checking for consecutive limit ups...")
-    
-    # Filter for today's limit ups first
-    todays_zt = []
+    results = []
+    print(f"Analyzing {len(candidates)} stocks...")
+
     for stock in candidates:
-        change = stock['f3']
         code = stock['f12']
         name = stock['f14']
         
-        # Skip if data is invalid
-        if change == '-': 
-            continue
-            
-        if is_limit_up(float(change), code, name):
-            todays_zt.append(stock)
-            
-    print(f"Today's Limit Up Count (in top 60): {len(todays_zt)}")
-    
-    consecutive_zt = []
-    
-    for i, stock in enumerate(todays_zt):
-        code = stock['f12']
-        name = stock['f14']
-        
-        # print(f"Checking {code} {name}...")
-        
-        # Fetch history
+        # Skip if price change is invalid
         try:
-            df = get_kline_data(code, days=30)
-        except Exception:
+            pct = float(stock['f3'])
+        except:
             continue
             
-        if df is None or len(df) < 2:
+        # We are looking for strong stocks, so filter by pct > 0 at least, 
+        # unless it's in our fallback list where we want to analyze failure too.
+        # But for "Limit Up" analysis, we usually care about > 5% or > 9%
+        
+        # 2. Get History
+        df = get_kline_data(code, days=30)
+        if df is None or len(df) < 5:
             continue
             
-        # Calculate daily change pct
+        # Calculate Pct Change correctly from History
         df['prev_close'] = df['close'].shift(1)
-        df['pct_change'] = ((df['close'] - df['prev_close']) / df['prev_close'] * 100).round(2)
+        df['pct'] = ((df['close'] - df['prev_close']) / df['prev_close'] * 100).round(2)
         
-        today_data = df.iloc[-1]
+        # Check Today's (Latest) Status
+        today = df.iloc[-1]
         
-        # Board Count Calculation
-        boards = 1
-        # Check backwards from yesterday
-        for j in range(2, len(df)):
-            idx = -j
-            if idx * -1 > len(df): break
-            row = df.iloc[idx]
-            if is_limit_up(row['pct_change'], code, name):
-                boards += 1
-            else:
-                break
+        # Check Boards (Consecutive Limit Ups)
+        # Limit Up Threshold Approximation
+        is_20cm = code.startswith(('300', '688'))
+        limit_thr = 19.5 if is_20cm else 9.5
+        if 'ST' in name: limit_thr = 4.9
         
-        # Only keep if >= 2 boards
-        if boards >= 2:
-             # Calculate RSI
+        boards = 0
+        # Check backwards
+        # 0 is today, -1 is yesterday? No, iloc[-1] is today.
+        
+        # If today is limit up
+        if today['pct'] >= limit_thr:
+            boards = 1
+            for i in range(2, 10):
+                if len(df) < i: break
+                row = df.iloc[-i]
+                if row['pct'] >= limit_thr:
+                    boards += 1
+                else:
+                    break
+        else:
+            # If today is NOT limit up, boards is 0 (broken)
+            # But maybe user wants to see "Broken 2-boarders"?
+            # Let's count how many boards it HAD before today
+            prev_boards = 0
+            for i in range(2, 10):
+                if len(df) < i: break
+                row = df.iloc[-i]
+                if row['pct'] >= limit_thr:
+                    prev_boards += 1
+                else:
+                    break
+            
+            if prev_boards >= 2:
+                # It was a high boarder that broke today
+                boards = -prev_boards # Mark as negative to indicate broken
+        
+        # Filter: Only show 2+ boards OR Broken 2+ boards
+        if abs(boards) >= 2:
+            # RSI
             delta = df['close'].diff()
             gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
             loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
             rs = gain / loss
             df['rsi'] = 100 - (100 / (1 + rs))
+            rsi = df.iloc[-1]['rsi']
             
-            rsi_val = df.iloc[-1]['rsi']
-            
-            # Volume Ratio
+            # Vol Ratio
+            vol = today['volume']
             prev_vol = df.iloc[-2]['volume']
-            vol_ratio = today_data['volume'] / prev_vol if prev_vol > 0 else 0
+            vol_ratio = vol / prev_vol if prev_vol > 0 else 0
             
-            stock_info = {
-                'code': code,
-                'name': name,
-                'boards': boards,
-                'price': today_data['close'],
-                'rsi': round(rsi_val, 2) if pd.notnull(rsi_val) else 0,
-                'vol_ratio': round(vol_ratio, 2),
-                'change_pct': today_data['pct_change']
-            }
-            consecutive_zt.append(stock_info)
+            results.append({
+                "code": code,
+                "name": name,
+                "boards": boards,
+                "price": today['close'],
+                "pct": today['pct'],
+                "rsi": round(rsi, 2) if pd.notnull(rsi) else 0,
+                "vol_ratio": round(vol_ratio, 2)
+            })
 
-    # Sort by board count desc
-    consecutive_zt.sort(key=lambda x: x['boards'], reverse=True)
+    # Sort: Positive boards desc, then negative boards asc (broken high boards first)
+    results.sort(key=lambda x: (x['boards'] > 0, abs(x['boards'])), reverse=True)
     
-    return consecutive_zt
-
-if __name__ == "__main__":
-    results = analyze_consecutive_limit_ups()
-    
-    print("\n" + "="*80)
-    print(f"{'CONSECUTIVE LIMIT UP ANALYSIS (2+ BOARDS)':^80}")
-    print("="*80)
-    
-    # Headers
-    print(f"{'Code':<10} {'Name':<10} {'Boards':<8} {'Price':<8} {'RSI':<8} {'VolRatio':<10} {'Suggestion'}")
-    print("-" * 80)
+    print("\n" + "="*90)
+    print(f"{'MARKET SCAN: CONSECUTIVE LIMIT UPS & BROKEN BOARDS':^90}")
+    print("="*90)
+    print(f"{'Code':<8} {'Name':<10} {'Status':<12} {'Price':<8} {'Change%':<8} {'RSI':<6} {'VolRatio':<8} {'Analysis'}")
+    print("-" * 90)
     
     if not results:
-        print("No consecutive limit up stocks found in top gainers.")
+        print("No stocks with 2+ consecutive limit ups (or broken ones) found in scan.")
     
-    for s in results:
-        suggestion = "Watch"
-        if s['rsi'] > 85:
-            if s['vol_ratio'] < 0.8:
-                suggestion = "Strong Accel"
-            elif s['vol_ratio'] < 1.5:
-                suggestion = "Hold"
-            else:
-                suggestion = "High Volatility"
+    for r in results:
+        status = f"{r['boards']} Board" if r['boards'] > 0 else f"Broken {abs(r['boards'])}B"
         
-        print(f"{s['code']:<10} {s['name']:<10} {s['boards']:<8} {s['price']:<8} {s['rsi']:<8} {s['vol_ratio']:<10} {suggestion}")
+        # Simple Analysis String
+        if r['boards'] > 0:
+            if r['rsi'] > 85 and r['vol_ratio'] < 1.0:
+                analysis = "ACCEL (Buy)"
+            elif r['vol_ratio'] > 2.0:
+                analysis = "High Vol (Risk)"
+            else:
+                analysis = "Hold"
+        else:
+            analysis = "Failed/Exit"
+            
+        print(f"{r['code']:<8} {r['name']:<10} {status:<12} {r['price']:<8} {r['pct']:<8} {r['rsi']:<6} {r['vol_ratio']:<8} {analysis}")
 
-    print("\nAnalysis Complete.")
+if __name__ == "__main__":
+    analyze()
